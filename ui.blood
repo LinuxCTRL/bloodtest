@@ -1,0 +1,282 @@
+namespace bloodtest
+
+// The animated terminal UI. Rendering is pure: a Frame goes in, a
+// string of ANSI + block characters comes out, so every visual is
+// testable with plain numbers. The Progress service is the second
+// service swap in this project: main provides Progress.Tui for the
+// animated waves, or Progress.Silent for plain text (--no-ui), and
+// the probe code calling Progress.tick never knows which it got.
+
+pub struct Frame {
+    pub phase: str,
+    pub headline: str,
+    pub wave: Vec<u64>,
+    pub wave_max: u64,
+    pub gauge: u64,
+    pub gauge_max: u64,
+    pub detail: str,
+    pub context: str,
+    pub tick: u64,
+}
+
+pub service Progress default Progress.Silent {
+    fn animated() -> bool;
+    fn start();
+    fn tick(frame: Frame);
+    fn finish();
+}
+
+pub layer Progress.Silent: Progress {
+    fn animated() -> bool {
+        false
+    }
+
+    fn start() {
+    }
+
+    fn tick(frame: Frame) {
+    }
+
+    fn finish() {
+    }
+}
+
+// Write without failing: a broken pipe must not kill a speed test
+// that is otherwise measuring fine.
+fn emit(text: str) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out(text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub layer Progress.Tui: Progress needs { std.sys.Stdio, std.sys.Env } {
+    fn animated() -> bool {
+        true
+    }
+
+    fn start() {
+        // Hide the cursor, clear, go home. Frames redraw in place.
+        let _ = emit("\x1b[?25l\x1b[2J\x1b[H")
+    }
+
+    fn tick(frame: Frame) {
+        let color = std.sys.Env.var("NO_COLOR") is .None
+        let _ = emit(render_frame(frame, color))
+    }
+
+    fn finish() {
+        let _ = emit("\n\x1b[?25h")
+    }
+}
+
+// Sleep that swallows cancellation: animation pacing must never
+// fail the measurement it is decorating.
+pub fn nap(ms: i64) -> bool needs { std.tasks.Tasks } {
+    try {
+        std.tasks.sleep(std.time.millis(ms))?
+        true
+    } catch {
+        std.tasks.Cancelled { .. } => false,
+    }
+}
+
+pub fn spinner(tick: u64) -> str {
+    let step = tick % 4
+    if step == 0 {
+        "◐"
+    } else if step == 1 {
+        "◓"
+    } else if step == 2 {
+        "◑"
+    } else {
+        "◒"
+    }
+}
+
+fn block(height: u64) -> str {
+    if height >= 8 {
+        "█"
+    } else if height == 7 {
+        "▇"
+    } else if height == 6 {
+        "▆"
+    } else if height == 5 {
+        "▅"
+    } else if height == 4 {
+        "▄"
+    } else if height == 3 {
+        "▃"
+    } else if height == 2 {
+        "▂"
+    } else {
+        "▁"
+    }
+}
+
+// The load wave: one block per sample, height scaled to the peak.
+// Short waves are left-padded with flatline so the wave grows in
+// from the right like a heart monitor.
+pub fn wave_line(wave: Vec<u64>, wave_max: u64, width: u64) -> str {
+    let out = ""
+    let shown = wave.len()
+    if shown > width {
+        shown = width
+    }
+    let pad: u64 = 0
+    loop {
+        if pad + shown >= width {
+            break
+        }
+        out.push("▁")
+        pad = pad + 1
+    }
+    let i = wave.len() - shown
+    loop {
+        if i >= wave.len() {
+            break
+        }
+        let height: u64 = 1
+        if wave_max > 0 {
+            height = 1 + wave[i] * 7 / wave_max
+            if height > 8 {
+                height = 8
+            }
+        }
+        out.push(block(height))
+        i = i + 1
+    }
+    out
+}
+
+fn partial(eighths: u64) -> str {
+    if eighths >= 7 {
+        "▉"
+    } else if eighths == 6 {
+        "▊"
+    } else if eighths == 5 {
+        "▋"
+    } else if eighths == 4 {
+        "▌"
+    } else if eighths == 3 {
+        "▍"
+    } else if eighths == 2 {
+        "▎"
+    } else {
+        "▏"
+    }
+}
+
+// A gauge bar with eighth-block precision on the leading edge.
+pub fn gauge_line(value: u64, gauge_max: u64, width: u64) -> str {
+    let out = ""
+    let eighths: u64 = 0
+    if gauge_max > 0 {
+        eighths = value * width * 8 / gauge_max
+        if eighths > width * 8 {
+            eighths = width * 8
+        }
+    }
+    let full = eighths / 8
+    let rest = eighths % 8
+    let i: u64 = 0
+    loop {
+        if i >= width {
+            break
+        }
+        if i < full {
+            out.push("█")
+        } else if i == full && rest > 0 {
+            out.push(partial(rest))
+        } else {
+            out.push("░")
+        }
+        i = i + 1
+    }
+    out
+}
+
+// Decorative load wave for phases with no live number yet. Values
+// are heights 1..8, shifted by tick so the wave rolls.
+pub fn load_wave(tick: u64, width: u64) -> Vec<u64> {
+    let pattern: Vec<u64> = [1, 2, 4, 6, 8, 6, 4, 2]
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    loop {
+        if i >= width {
+            break
+        }
+        out.push(pattern[(i + tick) % 8])
+        i = i + 1
+    }
+    out
+}
+
+pub fn render_frame(frame: Frame, color: bool) -> str {
+    let red = ""
+    let bright = ""
+    let dim = ""
+    let reset = ""
+    if color {
+        red = "\x1b[1;38;5;196m"
+        bright = "\x1b[38;5;203m"
+        dim = "\x1b[2m"
+        reset = "\x1b[0m"
+    }
+    let spin = spinner(frame.tick)
+    let wave = wave_line(frame.wave, frame.wave_max, 44)
+    let gauge = gauge_line(frame.gauge, frame.gauge_max, 44)
+    let out = "\x1b[H"
+    out.push("  $red● bloodtest$reset                                  $bright$spin$reset\x1b[K\n")
+    out.push("  $dim────────────────────────────────────────────$reset\x1b[K\n")
+    out.push("  $red${frame.phase}$reset   ${frame.headline}\x1b[K\n")
+    out.push("  $bright$gauge$reset\x1b[K\n")
+    out.push("  $red$wave$reset\x1b[K\n")
+    out.push("  ${frame.detail}\x1b[K\n")
+    out.push("  $dim${frame.context}$reset\x1b[K\x1b[J")
+    out
+}
+
+test "wave scales to peak and pads left" {
+    let wave: Vec<u64> = [0, 50, 100]
+    assert wave_line(wave, 100, 5) == "▁▁▁▄█"
+    assert wave_line([], 100, 3) == "▁▁▁"
+    // Only the last `width` samples show.
+    assert wave_line([100, 0, 0], 100, 2) == "▁▁"
+}
+
+test "gauge fills proportionally" {
+    assert gauge_line(0, 100, 4) == "░░░░"
+    assert gauge_line(100, 100, 4) == "████"
+    assert gauge_line(50, 100, 4) == "██░░"
+    assert gauge_line(200, 100, 4) == "████"
+    assert gauge_line(1, 16, 4) == "▎░░░"
+}
+
+test "load wave rolls with tick" {
+    let a = load_wave(0, 8)
+    let b = load_wave(1, 8)
+    assert a.len() == 8
+    assert a[4] == 8
+    assert b[3] == 8
+}
+
+test "frame renders phase and headline" {
+    let frame = Frame {
+        phase: "DOWNLOAD",
+        headline: "96.3 Mbps",
+        wave: [10, 50, 96],
+        wave_max: 100,
+        gauge: 963,
+        gauge_max: 1000,
+        detail: "4.2 / 10 MiB",
+        context: "ping 162 ms",
+        tick: 1,
+    }
+    let text = render_frame(frame, false)
+    assert text.contains("DOWNLOAD")
+    assert text.contains("96.3 Mbps")
+    assert text.contains("ping 162 ms")
+}

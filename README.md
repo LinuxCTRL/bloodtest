@@ -16,6 +16,14 @@ The network lives behind a Blood **service**, `Probe`. `main` provides
 `Probe.Fake` (fixed numbers, zero network). Same math, same report —
 that swap is the whole lesson.
 
+While it measures, the terminal draws animated load waves: ping samples
+land one by one, download counts real bytes arriving on curl's stdout
+pipe every ~80 ms, upload follows curl's progress bar. That is the
+second service swap: `Progress.Tui` draws the waves, `Progress.Silent`
+(`--no-ui`) prints plain text, and the probe code never knows which.
+`--fake` plays the whole show offline with deterministic ticks.
+`NO_COLOR` keeps the animation without colour.
+
 ## Install Blood
 
 Linux x86-64 needs glibc 2.27+ and Clang 16+. macOS 15+ on Apple Silicon
@@ -31,17 +39,30 @@ blood --version
 ## Run
 
 ```sh
-blood test            # 7 tests, no network needed
+blood test            # 12 tests, no network needed
 blood run -- --fake   # deterministic demo, offline
 blood run             # real test, saves to history
 blood run -- --mb 1   # smaller download (1, 10 default, or 100 MiB)
+blood run -- --no-ui  # plain text, no animated waves
 blood run -- --history
 blood check && blood lint
 blood build bloodtest.main -o bloodtest-bin --release
 ./bloodtest-bin --fake
 ```
 
-Example (real run, café wifi, 2026-12-30):
+Example (animated run, café wifi, 2026-12-30 — frames redraw in place):
+
+```text
+  ● bloodtest                                  ◓
+  ────────────────────────────────────────────
+  DOWNLOAD   11.2 Mbps
+  █████▎░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░
+  ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▅█
+  0.5 / 1 MiB · 0.4 s
+  ping 149 ms · jitter 9 ms
+```
+
+Plain mode (`--no-ui`) ends with the same summary either way:
 
 ```text
 bloodtest: probing...
@@ -57,6 +78,7 @@ saved to bloodtest-history.csv
 |---|---|
 | `stats.blood` | Pure math: Mbps, median, jitter, grade — no I/O |
 | `probe.blood` | `Probe` service + `Probe.Live` (curl) + `Probe.Fake` |
+| `ui.blood` | Pure wave/gauge/frame rendering + `Progress` service (Tui/Silent) |
 | `history.blood` | CSV history append/read |
 | `main.blood` | CLI flags, report, service wiring |
 

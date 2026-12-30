@@ -3,39 +3,105 @@ namespace bloodtest
 // bloodtest: a small, honest speed test written in Blood.
 // Latency + upload via Cloudflare, download via OVH proof files.
 // Swap Probe.Live for Probe.Fake and the whole report runs offline.
+// Swap Progress.Tui for Progress.Silent and the animated load
+// waves become plain text (--no-ui).
 
 pub fn usage() -> str {
-    "bloodtest - speed test in Blood\n\nusage: bloodtest [--fake] [--mb 1|10|100] [--history] [--help]\n  --fake     deterministic numbers, no network (service swap demo)\n  --mb N     download size in MiB: 1, 10 (default) or 100\n  --history  print bloodtest-history.csv and exit\n"
+    "bloodtest - speed test in Blood\n\nusage: bloodtest [--fake] [--mb 1|10|100] [--no-ui] [--history] [--help]\n  --fake     deterministic numbers, no network (service swap demo)\n  --mb N     download size in MiB: 1, 10 (default) or 100\n  --no-ui    plain text, no animated waves\n  --ui       force animated waves even without TERM\n  --history  print bloodtest-history.csv and exit\n"
 }
 
-fn report(mb: u64, save: bool) needs { Probe, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ProbeError } {
-    std.sys.Stdio.write_out("bloodtest: probing...\n")?
-
-    let pings: Vec<u64> = []
-    let i: u64 = 0
-    loop {
-        if i >= 6 {
-            break
-        }
-        let sample = Probe.ping_ms()?
-        // First probe pays DNS + TLS setup: warmup, not counted.
-        if i > 0 {
-            pings.push(sample)
-        }
-        i = i + 1
+priv fn report(mb: u64, save: bool, ui: bool) needs { Probe, Progress, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ProbeError } {
+    if ui {
+        Progress.start()
+    } else {
+        std.sys.Stdio.write_out("bloodtest: probing...\n")?
     }
-    let ping = median(pings)
-    let best = minimum(pings)
-    let jit = jitter(pings)
 
-    let down = Probe.download(mb)?
-    let down_tenths = mbps_tenths(down)
-    let up = Probe.upload(1)?
-    let up_tenths = mbps_tenths(up)
+    let ping: u64 = 0
+    let best: u64 = 0
+    let jit: u64 = 0
+    let down_tenths: u64 = 0
+    let up_tenths: u64 = 0
+    let ping_wave: Vec<u64> = []
+    let ping_peak: u64 = 100
+    let failed: u64 = 0
+
+    try {
+        let pings: Vec<u64> = []
+        let i: u64 = 0
+        loop {
+            if i >= 6 {
+                break
+            }
+            let sample = Probe.ping_ms()?
+            ping_wave.push(sample)
+            if sample > ping_peak {
+                ping_peak = sample
+            }
+            let n = i + 1
+            Progress.tick(Frame {
+                phase: "PING",
+                headline: "$sample ms",
+                wave: ping_wave.clone(),
+                wave_max: ping_peak,
+                gauge: sample,
+                gauge_max: 300,
+                detail: "probe $n / 6",
+                context: "first probe is warmup, median of 5 counts",
+                tick: n,
+            })
+            // First probe pays DNS + TLS setup: warmup, not counted.
+            if i > 0 {
+                pings.push(sample)
+            }
+            i = i + 1
+        }
+        ping = median(pings)
+        best = minimum(pings)
+        jit = jitter(pings)
+
+        let down_context = "ping $ping ms · jitter $jit ms"
+        let down = Probe.download(mb, down_context)?
+        down_tenths = mbps_tenths(down)
+        let down_text = format_tenths(down_tenths)
+        let up_context = "ping $ping ms · download $down_text Mbps"
+        let up = Probe.upload(1, up_context)?
+        up_tenths = mbps_tenths(up)
+    } catch {
+        ProbeError { code } => {
+            failed = code
+        },
+    }
+
+    if failed != 0 {
+        if ui {
+            Progress.finish()
+        }
+        fail ProbeError { code: failed }
+    }
 
     let down_text = format_tenths(down_tenths)
     let up_text = format_tenths(up_tenths)
     let verdict = grade(down_tenths)
+
+    if ui {
+        let gauge_max: u64 = 1000
+        if down_tenths > gauge_max {
+            gauge_max = down_tenths
+        }
+        Progress.tick(Frame {
+            phase: "DONE",
+            headline: "$down_text Mbps · $verdict",
+            wave: ping_wave.clone(),
+            wave_max: ping_peak,
+            gauge: down_tenths,
+            gauge_max: gauge_max,
+            detail: "ping $ping ms (best $best, jitter $jit) · upload $up_text Mbps",
+            context: "wave is your ping, gauge is download",
+            tick: 0,
+        })
+        Progress.finish()
+    }
 
     let out = "ping      $ping ms (best $best ms, jitter $jit ms)\n"
     out.push("download  $down_text Mbps ($verdict)\n")
@@ -49,11 +115,27 @@ fn report(mb: u64, save: bool) needs { Probe, std.sys.Stdio, std.sys.Fs, std.sys
     }
 }
 
+priv fn run_report(mb: u64, save: bool, ui: bool) -> u8 needs { Probe, Progress, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    try { report(mb, save, ui)? } catch {
+        ProbeError { code } => {
+            std.sys.Stdio.eprintln("bloodtest: probe failed code $code (network? curl installed?)")
+            return 1
+        },
+        _ => {
+            std.sys.Stdio.eprintln("bloodtest: io error")
+            return 1
+        },
+    }
+    0
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
     let fake = false
     let mb: u64 = 10
     let show_history = false
+    let no_ui = false
+    let force_ui = false
     let i: u64 = 0
     loop {
         if i >= args.len() {
@@ -64,6 +146,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
             fake = true
         } else if arg == "--history" {
             show_history = true
+        } else if arg == "--no-ui" {
+            no_ui = true
+        } else if arg == "--ui" {
+            force_ui = true
         } else if arg == "--help" {
             std.sys.Stdio.write_out(usage())?
             return 0
@@ -86,30 +172,39 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
         return 0
     }
 
-    if fake {
-        provide { std.sys.Host, Probe.Fake } {
-            try { report(mb, false)? } catch {
-                ProbeError { .. } => {
-                    std.sys.Stdio.eprintln("bloodtest: probe failed")
-                    return 1
-                },
-                _ => ?,
-            }
-        }
-    } else {
-        provide { std.sys.Host, Probe.Live } {
-            try { report(mb, true)? } catch {
-                ProbeError { code } => {
-                    std.sys.Stdio.eprintln("bloodtest: probe failed code $code (network? curl installed?)")
-                    return 1
-                },
-                _ => ?,
+    // Animated by default on a real terminal; plain when TERM is
+    // missing/dumb or --no-ui. --ui forces it (demos, captures).
+    let ui = false
+    if force_ui {
+        ui = true
+    } else if !no_ui {
+        if std.sys.Env.var("TERM") is .Some(term) {
+            if term != "dumb" && term != "" {
+                ui = true
             }
         }
     }
-    0
+
+    if fake && ui {
+        provide { std.sys.Host, std.tasks.PoolTasks, Probe.Fake, Progress.Tui } {
+            return run_report(mb, false, true)
+        }
+    } else if fake {
+        provide { std.sys.Host, std.tasks.PoolTasks, Probe.Fake, Progress.Silent } {
+            return run_report(mb, false, false)
+        }
+    } else if ui {
+        provide { std.sys.Host, std.tasks.PoolTasks, Probe.Live, Progress.Tui } {
+            return run_report(mb, true, true)
+        }
+    } else {
+        provide { std.sys.Host, std.tasks.PoolTasks, Probe.Live, Progress.Silent } {
+            return run_report(mb, true, false)
+        }
+    }
 }
 
 test "usage mentions fake mode" {
     assert usage().contains("--fake")
+    assert usage().contains("--no-ui")
 }
