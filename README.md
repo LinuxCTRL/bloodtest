@@ -36,6 +36,17 @@ draws the gauge, `Progress.Silent` (`--no-ui`) prints plain text, and
 the probe code never knows which. `--fake` plays the whole show offline
 with deterministic ticks. `NO_COLOR` keeps the animation without colour.
 
+## Screenshots
+
+Real run on café wifi, 2026-12-30 — ping probes landing one by one,
+the download gauge at 5.6 of 6.0 seconds, and the final card:
+
+![bloodtest ping phase: gauge needle at 165 ms, probe 1 of 6](docs/screenshots/bloodtest-ping.png)
+
+![bloodtest download phase: needle sweeping to 172.3 Mbps, load wave along the bottom](docs/screenshots/bloodtest-download.png)
+
+![bloodtest done: 172.6 Mbps download, 22.5 Mbps upload, ping 152 ms](docs/screenshots/bloodtest-done.png)
+
 ## Install Blood
 
 Linux x86-64 needs glibc 2.27+ and Clang 16+. macOS 15+ on Apple Silicon
