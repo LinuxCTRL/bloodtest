@@ -1,8 +1,10 @@
 namespace bloodtest
 
-// The animated terminal UI. Rendering is pure: a Frame goes in, a
-// string of ANSI + block characters comes out, so every visual is
-// testable with plain numbers. The Progress service is the second
+// The animated terminal UI, composed with real batatui widgets
+// (orhun/batatui, pinned in package.blood): a rounded Block panel,
+// Paragraph dial/number, Sparkline load wave, flushed as an ANSI
+// diff. Rendering is pure: a Frame goes in, a frame string comes
+// out, so every visual is testable with plain numbers. The Progress service is the second
 // service swap in this project: main provides Progress.Tui for the
 // animated gauge, or Progress.Silent for plain text (--no-ui), and
 // the probe code calling Progress.tick never knows which it got.
@@ -72,7 +74,7 @@ pub layer Progress.Tui: Progress needs { std.sys.Stdio, std.sys.Env } {
     }
 
     fn finish() {
-        let _ = emit("\n\x1b[?25h")
+        let _ = emit("\x1b[21;1H\n\x1b[?25h")
     }
 }
 
@@ -98,61 +100,6 @@ pub fn spinner(tick: u64) -> str {
     } else {
         "◒"
     }
-}
-
-fn block(height: u64) -> str {
-    if height >= 8 {
-        "█"
-    } else if height == 7 {
-        "▇"
-    } else if height == 6 {
-        "▆"
-    } else if height == 5 {
-        "▅"
-    } else if height == 4 {
-        "▄"
-    } else if height == 3 {
-        "▃"
-    } else if height == 2 {
-        "▂"
-    } else {
-        "▁"
-    }
-}
-
-// The load wave: one block per sample, height scaled to the peak.
-// Short waves are left-padded with flatline so the wave grows in
-// from the right like a heart monitor.
-pub fn wave_line(wave: Vec<u64>, wave_max: u64, width: u64) -> str {
-    let out = ""
-    let shown = wave.len()
-    if shown > width {
-        shown = width
-    }
-    let pad: u64 = 0
-    loop {
-        if pad + shown >= width {
-            break
-        }
-        out.push("▁")
-        pad = pad + 1
-    }
-    let i = wave.len() - shown
-    loop {
-        if i >= wave.len() {
-            break
-        }
-        let height: u64 = 1
-        if wave_max > 0 {
-            height = 1 + wave[i] * 7 / wave_max
-            if height > 8 {
-                height = 8
-            }
-        }
-        out.push(block(height))
-        i = i + 1
-    }
-    out
 }
 
 // Decorative load wave for phases with no live number yet. Values
@@ -382,21 +329,65 @@ fn scale_line(frame: Frame) -> str {
 }
 
 
-pub fn render_frame(frame: Frame, color: bool) -> str {
-    let red = ""
-    let bright = ""
-    let cream = ""
-    let dim = ""
-    let reset = ""
-    if color {
-        red = "\x1b[1;38;5;196m"
-        bright = "\x1b[38;5;203m"
-        cream = "\x1b[1;38;5;230m"
-        dim = "\x1b[2m"
-        reset = "\x1b[0m"
+// One dial row as styled spans: arcs red, needle and pivot cream
+// so the sweep reads against them; plain text keeps ▓ vs █.
+fn dial_line(text: str, color: bool) -> batatui.Line {
+    let spans: Vec<batatui.Span> = []
+    let i: u64 = 0
+    loop {
+        if i >= text.len() {
+            break
+        }
+        let j = std.text.next_grapheme(text, i)
+        let glyph = text[i..j].clone()
+        let style = batatui.Style {}
+        if color && glyph == "▓" {
+            style = batatui.Style { fg: .Indexed(196) }
+        } else if color && (glyph == "█" || glyph == "●") {
+            style = batatui.Style { fg: .Indexed(230), add: batatui.BOLD }
+        }
+        spans.push(batatui.span(glyph, style))
+        i = j
     }
-    let spin = spinner(frame.tick)
-    let wave = wave_line(frame.wave, frame.wave_max, 44)
+    batatui.rich(move spans)
+}
+
+// Sparkline data for the last `width` samples, left-padded with
+// absent bars so the wave grows in from the right.
+fn spark_data(values: Vec<u64>, width: u64) -> Vec<batatui.SparklineBar> {
+    let data: Vec<batatui.SparklineBar> = []
+    let shown = values.len()
+    if shown > width {
+        shown = width
+    }
+    let pad: u64 = 0
+    loop {
+        if pad + shown >= width {
+            break
+        }
+        data.push(batatui.SparklineBar { value: .None })
+        pad = pad + 1
+    }
+    let i = values.len() - shown
+    loop {
+        if i >= values.len() {
+            break
+        }
+        data.push(batatui.SparklineBar { value: .Some(values[i]) })
+        i = i + 1
+    }
+    data
+}
+
+pub fn render_frame(frame: Frame, color: bool) -> str {
+    let red = batatui.Style {}
+    let cream = batatui.Style {}
+    let dim = batatui.Style {}
+    if color {
+        red = batatui.Style { fg: .Indexed(196), add: batatui.BOLD }
+        cream = batatui.Style { fg: .Indexed(230), add: batatui.BOLD }
+        dim = batatui.Style { fg: .DarkGray, add: batatui.DIM }
+    }
     // Headline "96.3 Mbps" splits into the huge number and its
     // unit; "connecting..." has no number yet, so the dial shows
     // dashes until the first bytes land.
@@ -420,32 +411,54 @@ pub fn render_frame(frame: Frame, color: bool) -> str {
             }
         }
     }
-    let out = "\x1b[H"
-    out.push("  $red● bloodtest$reset                                  $bright$spin$reset\x1b[K\n")
-    out.push("  $dim────────────────────────────────────────────$reset\x1b[K\n")
-    for line in dial_lines(frame.gauge, frame.gauge_max) {
-        // Arcs red, needle and pivot cream so the sweep reads
-        // against them; plain text keeps ▓ vs █ for the same job.
-        let painted = line.replace("█", "$cream█$red").replace("●", "$cream●$red")
-        out.push("  $red$painted$reset\x1b[K\n")
-    }
-    let scale = scale_line(frame)
-    out.push("  $dim$scale$reset\x1b[K\n")
-    for line in big_number_lines(number, unit) {
-        out.push("  $cream$line$reset\x1b[K\n")
-    }
-    out.push("  $red$wave$reset\x1b[K\n")
-    out.push("  ${frame.detail}\x1b[K\n")
-    out.push("  $dim${frame.context}$reset\x1b[K\x1b[J")
-    out
-}
 
-test "wave scales to peak and pads left" {
-    let wave: Vec<u64> = [0, 50, 100]
-    assert wave_line(wave, 100, 5) == "▁▁▁▄█"
-    assert wave_line([], 100, 3) == "▁▁▁"
-    // Only the last `width` samples show.
-    assert wave_line([100, 0, 0], 100, 2) == "▁▁"
+    let area = batatui.rect(0, 0, 48, 20)
+    let term = batatui.Terminal { viewport: .Fixed(area) }
+    let f = term.frame(area)
+    let spin = batatui.line(spinner(frame.tick))
+    spin.alignment = .Some(.Right)
+    let block = batatui.Block {
+        title: " ● bloodtest ",
+        titles: [spin],
+        kind: .Rounded,
+        border_style: red,
+        title_style: red,
+        padding: batatui.Padding { left: 1, right: 1 },
+    }
+    f.render_widget(block, area)
+    let inner = block.inner(area)
+    let rows = batatui.Layout {
+        constraints: [
+            batatui.Constraint.Length(9),
+            batatui.Constraint.Length(1),
+            batatui.Constraint.Length(5),
+            batatui.Constraint.Length(1),
+            batatui.Constraint.Length(1),
+            batatui.Constraint.Length(1),
+        ],
+    }.split(inner)
+
+    let dial = batatui.Text {}
+    for line in dial_lines(frame.gauge, frame.gauge_max) {
+        dial.lines.push(dial_line(line, color))
+    }
+    f.render_widget(batatui.Paragraph { content: dial }, rows[0])
+    f.render_widget(batatui.span(scale_line(frame), dim), rows[1])
+    let big = batatui.Text {}
+    for line in big_number_lines(number, unit) {
+        big.lines.push(batatui.rich([batatui.span(line, cream)]))
+    }
+    f.render_widget(batatui.Paragraph { content: big }, rows[2])
+    f.render_widget(batatui.Sparkline {
+        data: spark_data(frame.wave, inner.w),
+        maximum: .Some(frame.wave_max),
+        style: red,
+        absent_style: dim,
+        absent_symbol: "▁",
+    }, rows[3])
+    f.render_widget(batatui.line(frame.detail), rows[4])
+    f.render_widget(batatui.span(frame.context, dim), rows[5])
+    term.flush(move f)
 }
 
 test "load wave rolls with tick" {

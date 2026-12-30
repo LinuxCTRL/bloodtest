@@ -1,5 +1,6 @@
 Package {
     name: "bloodtest"
-    version: "0.4.0"
+    version: "0.5.0"
     entry: "bloodtest.main"
+    deps: [Dep { name: "batatui", allow_ffi: true }]
 }

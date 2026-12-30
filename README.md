@@ -31,7 +31,10 @@ concentric red arcs, a needle that sweeps as the speed climbs (fixed
 thing every run), the number huge underneath, and the load wave still
 rolling along the bottom. Ping samples land one by one, download counts
 real bytes arriving on curl's stdout pipe every ~80 ms, upload follows
-curl's progress bar. That is the second service swap: `Progress.Tui`
+curl's progress bar. The frame is composed with real
+[batatui](https://github.com/orhun/batatui) widgets (rounded Block panel,
+Paragraph dial/number, Sparkline load wave). That is the second service
+swap: `Progress.Tui`
 draws the gauge, `Progress.Silent` (`--no-ui`) prints plain text, and
 the probe code never knows which. `--fake` plays the whole show offline
 with deterministic ticks. `NO_COLOR` keeps the animation without colour.
@@ -61,8 +64,20 @@ blood --version
 
 ## Run
 
+The UI depends on [orhun/batatui](https://github.com/orhun/batatui), which
+Blood resolves as a workspace sibling (a fetched copy is refused because
+batatui's own gallery `main` provides `std.sys.Host`). Clone both side by
+side and drop a workspace file next to them:
+
 ```sh
-blood test            # 15 tests, no network needed
+git clone https://github.com/LinuxCTRL/bloodtest
+git clone https://github.com/orhun/batatui
+echo 'Workspace { members: ["bloodtest", "batatui"] }' > workspace.blood
+cd bloodtest
+```
+
+```sh
+blood test bloodtest  # 14 tests, no network needed
 blood run -- --fake   # deterministic demo, offline
 blood run             # real test, download at least 6 s, saves to history
 blood run -- --mb 1   # exact 1 MiB quick test (1, 10, or 100 MiB)
@@ -78,26 +93,26 @@ Example (animated `--fake` run — frames redraw in place, needle
 sweeping toward 89.0 on the 200 Mbps scale):
 
 ```text
-  ● bloodtest                                  ◑
-  ────────────────────────────────────────────
-                    ▓▓▓▓▓▓▓▓▓
-              ▓▓▓  ██           ▓▓▓
-           ▓▓       █▓▓▓▓▓▓▓        ▓▓
-        ▓▓     ▓▓▓  ██         ▓▓▓     ▓▓
-       ▓     ▓       ██▓▓▓▓        ▓     ▓
-      ▓    ▓     ▓▓   █       ▓▓     ▓    ▓
-     ▓    ▓    ▓▓     ██        ▓▓    ▓    ▓
-    ▓    ▓▓   ▓▓       ██        ▓▓   ▓▓    ▓
-    ▓    ▓    ▓        █●█        ▓    ▓    ▓
-  0                 DOWNLOAD          200 Mbps
-             ████ ████    ████ Mbps
-             █  █ █  █    █  █
-             ████ ████    █  █
-             █  █    █    █  █
-             ████ ████ ██ ████
-  ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▂▄▅▆▆▇▇▇▇▇▇▇▇
-  10.0 / 10 MiB · fake
-  ping 42 ms · jitter 0 ms
+╭ ● bloodtest ────────────────────────────────◐╮
+│                   ▓▓▓▓▓▓▓▓▓                  │
+│             ▓▓▓  ██           ▓▓▓            │
+│          ▓▓       █▓▓▓▓▓▓▓        ▓▓         │
+│       ▓▓     ▓▓▓  ██         ▓▓▓     ▓▓      │
+│      ▓     ▓       ██▓▓▓▓        ▓     ▓     │
+│     ▓    ▓     ▓▓   █       ▓▓     ▓    ▓    │
+│    ▓    ▓    ▓▓     ██        ▓▓    ▓    ▓   │
+│   ▓    ▓▓   ▓▓       ██        ▓▓   ▓▓    ▓  │
+│   ▓    ▓    ▓        █●█        ▓    ▓    ▓  │
+│ 0                   DONE            200 Mbps │
+│        ████ ████    ████ Mbps · fast         │
+│        █  █ █  █    █  █                     │
+│        ████ ████    █  █                     │
+│        █  █    █    █  █                     │
+│        ████ ████ ██ ████                     │
+│ ▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▁▃▃▃▃▃▃ │
+│ ping 42 ms (best 42, jitter 0) · upload 22.9 │
+│ needle is download, wave is your ping        │
+╰──────────────────────────────────────────────╯
 ```
 
 Plain mode (`--no-ui`) ends with the same summary either way:
@@ -116,7 +131,7 @@ saved to bloodtest-history.csv
 |---|---|
 | `stats.blood` | Pure math: Mbps, median, jitter, grade — no I/O |
 | `probe.blood` | `Probe` service + `Probe.Live` (curl) + `Probe.Fake` |
-| `ui.blood` | Pure dial/big-number/wave rendering + `Progress` service (Tui/Silent) |
+| `ui.blood` | Dial/big-number math + batatui frame composition + `Progress` service (Tui/Silent) |
 | `history.blood` | CSV history append/read |
 | `main.blood` | CLI flags, report, service wiring |
 
