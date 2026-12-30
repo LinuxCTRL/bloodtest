@@ -5,12 +5,15 @@ namespace bloodtest
 // Swap Probe.Live for Probe.Fake and the whole report runs offline.
 // Swap Progress.Tui for Progress.Silent and the animated load
 // waves become plain text (--no-ui).
+//
+// The default download runs at least 6 seconds so the connection
+// can stabilize; an explicit --mb is an exact-size quick test.
 
 pub fn usage() -> str {
-    "bloodtest - speed test in Blood\n\nusage: bloodtest [--fake] [--mb 1|10|100] [--no-ui] [--history] [--help]\n  --fake     deterministic numbers, no network (service swap demo)\n  --mb N     download size in MiB: 1, 10 (default) or 100\n  --no-ui    plain text, no animated waves\n  --ui       force animated waves even without TERM\n  --history  print bloodtest-history.csv and exit\n"
+    "bloodtest - speed test in Blood\n\nusage: bloodtest [--fake] [--mb 1|10|100] [--seconds N] [--no-ui] [--history] [--help]\n  --fake       deterministic numbers, no network (service swap demo)\n  (default)    download runs at least 6 s so the connection stabilizes\n  --mb N       exact download size in MiB: 1, 10 or 100 (quick test)\n  --seconds N  minimum download seconds (default 6, max 60; 0 = exact --mb)\n  --no-ui      plain text, no animated waves\n  --ui         force animated waves even without TERM\n  --history    print bloodtest-history.csv and exit\n"
 }
 
-priv fn report(mb: u64, save: bool, ui: bool) needs { Probe, Progress, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ProbeError } {
+priv fn report(mb: u64, min_ms: u64, save: bool, ui: bool) needs { Probe, Progress, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ProbeError } {
     if ui {
         Progress.start()
     } else {
@@ -61,7 +64,7 @@ priv fn report(mb: u64, save: bool, ui: bool) needs { Probe, Progress, std.sys.S
         jit = jitter(pings)
 
         let down_context = "ping $ping ms · jitter $jit ms"
-        let down = Probe.download(mb, down_context)?
+        let down = Probe.download(mb, min_ms, down_context)?
         down_tenths = mbps_tenths(down)
         let down_text = format_tenths(down_tenths)
         let up_context = "ping $ping ms · download $down_text Mbps"
@@ -115,8 +118,8 @@ priv fn report(mb: u64, save: bool, ui: bool) needs { Probe, Progress, std.sys.S
     }
 }
 
-priv fn run_report(mb: u64, save: bool, ui: bool) -> u8 needs { Probe, Progress, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
-    try { report(mb, save, ui)? } catch {
+priv fn run_report(mb: u64, min_ms: u64, save: bool, ui: bool) -> u8 needs { Probe, Progress, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    try { report(mb, min_ms, save, ui)? } catch {
         ProbeError { code } => {
             std.sys.Stdio.eprintln("bloodtest: probe failed code $code (network? curl installed?)")
             return 1
@@ -133,6 +136,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
     let args = std.os.args()
     let fake = false
     let mb: u64 = 10
+    let mb_set = false
+    let seconds: u64 = 6
+    let seconds_set = false
     let show_history = false
     let no_ui = false
     let force_ui = false
@@ -156,6 +162,13 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
         } else if arg == "--mb" {
             if i + 1 < args.len() {
                 mb = std.num.parse_u64(args[i + 1]) ?? 10
+                mb_set = true
+                i = i + 1
+            }
+        } else if arg == "--seconds" {
+            if i + 1 < args.len() {
+                seconds = std.num.parse_u64(args[i + 1]) ?? 6
+                seconds_set = true
                 i = i + 1
             }
         }
@@ -163,6 +176,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
     }
     if mb != 1 && mb != 10 && mb != 100 {
         mb = 10
+        mb_set = false
+    }
+    if seconds > 60 {
+        seconds = 60
+    }
+    // Default: at least 6 s of download. An explicit --mb alone is
+    // an exact-size quick test; --seconds overrides either way.
+    let min_ms: u64 = 6000
+    if seconds_set {
+        min_ms = seconds * 1000
+    } else if mb_set {
+        min_ms = 0
     }
 
     if show_history {
@@ -187,19 +212,19 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
 
     if fake && ui {
         provide { std.sys.Host, std.tasks.PoolTasks, Probe.Fake, Progress.Tui } {
-            return run_report(mb, false, true)
+            return run_report(mb, min_ms, false, true)
         }
     } else if fake {
         provide { std.sys.Host, std.tasks.PoolTasks, Probe.Fake, Progress.Silent } {
-            return run_report(mb, false, false)
+            return run_report(mb, min_ms, false, false)
         }
     } else if ui {
         provide { std.sys.Host, std.tasks.PoolTasks, Probe.Live, Progress.Tui } {
-            return run_report(mb, true, true)
+            return run_report(mb, min_ms, true, true)
         }
     } else {
         provide { std.sys.Host, std.tasks.PoolTasks, Probe.Live, Progress.Silent } {
-            return run_report(mb, true, false)
+            return run_report(mb, min_ms, true, false)
         }
     }
 }
@@ -207,4 +232,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError
 test "usage mentions fake mode" {
     assert usage().contains("--fake")
     assert usage().contains("--no-ui")
+    assert usage().contains("--seconds")
+    assert usage().contains("at least 6 s")
 }

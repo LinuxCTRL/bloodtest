@@ -7,7 +7,16 @@ It measures:
 
 - **Ping** — median of 5 zero-byte requests to Cloudflare (first probe is warmup, discarded)
 - **Jitter** — median jump between consecutive pings
-- **Download** — OVH proof files (1 / 10 / 100 MiB)
+- **Download** — runs at least **6 seconds** by default so the connection
+  can stabilize: it streams the OVH 100 MiB proof file on one connection,
+  stops at 6 s, and discards the first warmup second (setup + TCP
+  slow-start), so the reported speed is the settled one measured over the
+  following ~5 s. A link fast enough to finish 100 MiB early starts the
+  file again; a slow link stops at 6 s instead of grinding through it.
+  `--mb 1|10|100` is an exact-size quick test instead, and `--seconds N`
+  changes the minimum (0 = exact `--mb` file). Note the data: at
+  ~100 Mbps the default run transfers roughly 70 MB — use `--mb 10`
+  when data matters more than stability
 - **Upload** — 1 MB POST to Cloudflare
 - **History** — every live run appends one CSV line to `bloodtest-history.csv`
 
@@ -39,10 +48,11 @@ blood --version
 ## Run
 
 ```sh
-blood test            # 12 tests, no network needed
+blood test            # 14 tests, no network needed
 blood run -- --fake   # deterministic demo, offline
-blood run             # real test, saves to history
-blood run -- --mb 1   # smaller download (1, 10 default, or 100 MiB)
+blood run             # real test, download at least 6 s, saves to history
+blood run -- --mb 1   # exact 1 MiB quick test (1, 10, or 100 MiB)
+blood run -- --seconds 10  # longer, steadier download
 blood run -- --no-ui  # plain text, no animated waves
 blood run -- --history
 blood check && blood lint

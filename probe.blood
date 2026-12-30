@@ -17,7 +17,7 @@ pub struct ProbeError {
 
 pub service Probe default Probe.Live {
     fn ping_ms() -> u64 fails { ProbeError };
-    fn download(mb: u64, context: str) -> Sample fails { ProbeError };
+    fn download(mb: u64, min_ms: u64, context: str) -> Sample fails { ProbeError };
     fn upload(mb: u64, context: str) -> Sample fails { ProbeError };
 }
 
@@ -119,9 +119,24 @@ fn exit_code(status: std.sys.Exit) -> u64 {
 // One download attempt. Bytes stream through the pipe and are
 // counted, never stored; every ~80 ms a frame goes to Progress
 // with the window speed as the newest wave sample.
-fn download_once(mb: u64, context: str) -> Sample needs { std.sys.Process, std.sys.Clock, Progress } fails { ProbeError } {
-    let url = "https://proof.ovh.net/files/${mb}Mb.dat"
-    let child = spawn_curl(["-s", "--max-time", "120", url])?
+//
+// Two modes. Exact (min_ms == 0): stream the $mb MiB file once.
+// Minimum-duration (the default, 6 s): stream the 100 MiB file on
+// one connection and stop once download_done says the connection
+// has stabilized, discarding the first warmup second from the
+// sample. A link fast enough to finish 100 MiB early simply starts
+// the file again; a slow link stops at the minimum instead of
+// grinding through the whole file.
+fn download_once(mb: u64, min_ms: u64, context: str) -> Sample needs { std.sys.Process, std.sys.Clock, Progress } fails { ProbeError } {
+    let file_mb = mb
+    if min_ms > 0 && file_mb < 100 {
+        file_mb = 100
+    }
+    let target_text = format_tenths(min_ms / 100)
+    let start_detail = "0.0 / $mb MiB"
+    if min_ms > 0 {
+        start_detail = "0.0 MiB · 0.0 / $target_text s"
+    }
     let timer = std.time.Timer.start()
     let total: u64 = 0
     let window: u64 = 0
@@ -129,6 +144,8 @@ fn download_once(mb: u64, context: str) -> Sample needs { std.sys.Process, std.s
     let tick: u64 = 0
     let wave: Vec<u64> = []
     let peak: u64 = 1000
+    let warm_bytes: u64 = 0
+    let warm_ms: u64 = 0
     let buf = std.bytes.Bytes.new()
     Progress.tick(Frame {
         phase: "DOWNLOAD",
@@ -137,67 +154,110 @@ fn download_once(mb: u64, context: str) -> Sample needs { std.sys.Process, std.s
         wave_max: 8,
         gauge: 0,
         gauge_max: 1000,
-        detail: "0.0 / $mb MiB",
+        detail: start_detail,
         context: context.clone(),
         tick: 0,
     })
+    let finished = false
     loop {
-        // A read timeout is not an error here: it is the frame clock.
-        let n = try { std.sys.IoChild.read_stdout_within(mut child, mut buf, 80000000)? } catch {
-            std.sys.IoError { .. } => 18446744073709551615,
-        }
-        if n == 0 {
+        if finished {
             break
         }
-        if n != 18446744073709551615 {
-            total = total + n
-            window = window + n
-            buf.clear()
+        let url = "https://proof.ovh.net/files/${file_mb}Mb.dat"
+        let child = spawn_curl(["-s", "--max-time", "120", url])?
+        let stop_early = false
+        let timed_out = false
+        loop {
+            // A read timeout is not an error here: it is the frame clock.
+            let n = try { std.sys.IoChild.read_stdout_within(mut child, mut buf, 80000000)? } catch {
+                std.sys.IoError { .. } => 18446744073709551615,
+            }
+            if n == 0 {
+                break
+            }
+            if n != 18446744073709551615 {
+                total = total + n
+                window = window + n
+                buf.clear()
+            }
+            let now = std.time.Timer.elapsed_ms(timer)
+            // Mark the end of the warmup second (setup + slow-start).
+            if warm_ms == 0 && min_ms >= 3000 && now >= 1000 && total > 0 {
+                warm_bytes = total
+                warm_ms = now
+            }
+            if now > 125000 {
+                timed_out = true
+                break
+            }
+            if now - last_draw >= 80 {
+                let span = now - last_draw
+                let speed = mbps_tenths(Sample { bytes: window, ms: span })
+                wave.push(speed)
+                if speed > peak {
+                    peak = speed
+                }
+                // After warmup the headline is the steady speed,
+                // not the ramp-diluted cumulative average.
+                let live = mbps_tenths(steady_sample(total, now, warm_bytes, warm_ms))
+                let done_text = format_tenths(total * 10 / 1048576)
+                let secs_text = format_tenths(now / 100)
+                let live_text = format_tenths(live)
+                let headline = "$live_text Mbps"
+                if total == 0 {
+                    headline = "connecting..."
+                }
+                let detail = "$done_text / $mb MiB · $secs_text s"
+                if min_ms > 0 {
+                    detail = "$done_text MiB · $secs_text / $target_text s"
+                }
+                tick = tick + 1
+                Progress.tick(Frame {
+                    phase: "DOWNLOAD",
+                    headline: headline,
+                    wave: wave.clone(),
+                    wave_max: peak,
+                    gauge: live,
+                    gauge_max: peak,
+                    detail: detail,
+                    context: context.clone(),
+                    tick: tick,
+                })
+                window = 0
+                last_draw = now
+            }
+            if download_done(now, min_ms, total, warm_ms) {
+                stop_early = true
+                break
+            }
         }
-        let now = std.time.Timer.elapsed_ms(timer)
-        if now > 125000 {
+        // The child is consumed exactly once, here: abort when we
+        // stopped it ourselves, close when it finished on its own.
+        if timed_out {
             std.sys.IoChild.abort(move child)
             fail ProbeError { code: 2 }
-        }
-        if now - last_draw >= 80 {
-            let span = now - last_draw
-            let speed = mbps_tenths(Sample { bytes: window, ms: span })
-            wave.push(speed)
-            if speed > peak {
-                peak = speed
+        } else if stop_early {
+            std.sys.IoChild.abort(move child)
+            finished = true
+        } else {
+            let out = try { std.sys.IoChild.close(move child)? } catch {
+                std.sys.IoError { .. } => fail ProbeError { code: 6 },
             }
-            let live = mbps_tenths(Sample { bytes: total, ms: now })
-            let done_text = format_tenths(total * 10 / 1048576)
-            let secs_text = format_tenths(now / 100)
-            let live_text = format_tenths(live)
-            let headline = "$live_text Mbps"
-            if total == 0 {
-                headline = "connecting..."
+            if exit_code(out.status) != 0 || total == 0 {
+                fail ProbeError { code: 2 }
             }
-            tick = tick + 1
-            Progress.tick(Frame {
-                phase: "DOWNLOAD",
-                headline: headline,
-                wave: wave.clone(),
-                wave_max: peak,
-                gauge: live,
-                gauge_max: peak,
-                detail: "$done_text / $mb MiB · $secs_text s",
-                context: context.clone(),
-                tick: tick,
-            })
-            window = 0
-            last_draw = now
+            // Exact mode is one file; duration mode repeats the file
+            // only when a very fast link finished it before min_ms.
+            if min_ms == 0 || download_done(std.time.Timer.elapsed_ms(timer), min_ms, total, warm_ms) {
+                finished = true
+            }
         }
     }
     let elapsed = std.time.Timer.elapsed_ms(timer)
-    let out = try { std.sys.IoChild.close(move child)? } catch {
-        std.sys.IoError { .. } => fail ProbeError { code: 6 },
-    }
-    if exit_code(out.status) != 0 || total == 0 {
+    if total == 0 {
         fail ProbeError { code: 2 }
     }
-    Sample { bytes: total, ms: elapsed }
+    steady_sample(total, elapsed, warm_bytes, warm_ms)
 }
 
 // One upload attempt. The final numbers come from curl's write-out;
@@ -323,10 +383,10 @@ pub layer Probe.Live: Probe needs { std.sys.Process, std.sys.Fs, std.sys.Clock, 
         sample.ms
     }
 
-    fn download(mb: u64, context: str) -> Sample fails { ProbeError } {
+    fn download(mb: u64, min_ms: u64, context: str) -> Sample fails { ProbeError } {
         // OVH proof files: 1Mb.dat, 10Mb.dat, 100Mb.dat (MiB sizes).
-        try { download_once(mb, context)? } catch {
-            ProbeError { .. } => download_once(mb, context)?,
+        try { download_once(mb, min_ms, context)? } catch {
+            ProbeError { .. } => download_once(mb, min_ms, context)?,
         }
     }
 
@@ -349,34 +409,66 @@ pub layer Probe.Fake: Probe needs { Progress, std.tasks.Tasks } {
         42
     }
 
-    fn download(mb: u64, context: str) -> Sample fails { ProbeError } {
+    fn download(mb: u64, min_ms: u64, context: str) -> Sample fails { ProbeError } {
         if Progress.animated() {
-            let speeds: Vec<u64> = [120, 260, 430, 610, 760, 840, 890, 870, 905, 880, 895, 890, 890, 890]
+            // Ramp, then a plateau with a little life in it. In
+            // minimum-duration mode the show lasts the full minimum
+            // (75 ticks x 80 ms = 6 s by default), like the real run.
+            let ramp: Vec<u64> = [120, 260, 430, 610, 760, 840, 890, 870, 905, 880, 895, 890, 890, 890]
+            let plateau: Vec<u64> = [890, 880, 905, 895]
+            let ticks = ramp.len()
+            let nap_ms: i64 = 70
+            if min_ms > 0 {
+                ticks = min_ms / 80
+                nap_ms = 80
+            }
+            let target_text = format_tenths(min_ms / 100)
             let wave: Vec<u64> = []
             let i: u64 = 0
             loop {
-                if i >= speeds.len() {
+                if i >= ticks {
                     break
                 }
-                wave.push(speeds[i])
-                let live_text = format_tenths(speeds[i])
-                let done_text = format_tenths(mb * 10 * (i + 1) / speeds.len())
+                let speed = plateau[i % plateau.len()]
+                if i < ramp.len() {
+                    speed = ramp[i]
+                }
+                wave.push(speed)
+                let live_text = format_tenths(speed)
+                let detail = ""
+                if min_ms > 0 {
+                    let secs_text = format_tenths((i + 1) * 8 / 10)
+                    detail = "$secs_text / $target_text s · fake"
+                } else {
+                    let done_text = format_tenths(mb * 10 * (i + 1) / ticks)
+                    detail = "$done_text / $mb MiB · fake"
+                }
                 Progress.tick(Frame {
                     phase: "DOWNLOAD",
                     headline: "$live_text Mbps",
                     wave: wave.clone(),
                     wave_max: 1000,
-                    gauge: speeds[i],
+                    gauge: speed,
                     gauge_max: 1000,
-                    detail: "$done_text / $mb MiB · fake",
+                    detail: detail,
                     context: context.clone(),
                     tick: i + 1,
                 })
-                let _ = nap(70)
+                let _ = nap(nap_ms)
                 i = i + 1
             }
         }
-        Sample { bytes: mb * 1048576, ms: 942 }
+        if min_ms >= 3000 {
+            // Steady window after the discarded warmup second,
+            // at the same deterministic 89.0 Mbps.
+            let steady_ms = min_ms - 1000
+            Sample { bytes: 890 * steady_ms * 100 / 8, ms: steady_ms }
+        } else if min_ms > 0 {
+            Sample { bytes: 890 * min_ms * 100 / 8, ms: min_ms }
+        } else {
+            // Exact size at the same settled 89.0 Mbps.
+            Sample { bytes: mb * 1048576, ms: 942 * mb / 10 }
+        }
     }
 
     fn upload(mb: u64, context: str) -> Sample fails { ProbeError } {
@@ -413,9 +505,14 @@ pub layer Probe.Fake: Probe needs { Progress, std.tasks.Tasks } {
 test "fake probe is deterministic" {
     provide { Probe.Fake, Progress.Silent, std.tasks.PoolTasks } {
         assert Probe.ping_ms()? == 42
-        let down = Probe.download(10, "test")?
+        let down = Probe.download(10, 0, "test")?
         assert down.bytes == 10485760
         assert mbps_tenths(down) == 890
+        // Minimum-duration mode: 6 s run, warmup second discarded,
+        // same settled 89.0 Mbps over the steady 5 s window.
+        let steady = Probe.download(10, 6000, "test")?
+        assert steady.ms == 5000
+        assert mbps_tenths(steady) == 890
     }
 }
 

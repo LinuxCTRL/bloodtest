@@ -19,6 +19,33 @@ pub fn mbps_tenths(s: Sample) -> u64 {
     }
 }
 
+// A minimum-duration download discards its first second: DNS, TLS
+// and TCP slow-start live there, and counting them understates the
+// speed the connection settles at. What remains is the steady
+// sample. Without a warmup mark, the whole transfer counts.
+pub fn steady_sample(total_bytes: u64, total_ms: u64, warm_bytes: u64, warm_ms: u64) -> Sample {
+    if warm_ms == 0 || total_ms <= warm_ms || total_bytes <= warm_bytes {
+        Sample { bytes: total_bytes, ms: total_ms }
+    } else {
+        Sample { bytes: total_bytes - warm_bytes, ms: total_ms - warm_ms }
+    }
+}
+
+// Has a minimum-duration download run long enough to stop? It needs
+// the full minimum time, at least 1 MiB actually transferred (a
+// stalled connection must not "finish" on a trickle), and — when a
+// warmup second was discarded — a steady window of min_ms - 1 s, so
+// a slow start extends the run instead of shrinking the sample.
+pub fn download_done(elapsed_ms: u64, min_ms: u64, total_bytes: u64, warm_ms: u64) -> bool {
+    if min_ms == 0 || total_bytes < 1048576 || elapsed_ms < min_ms {
+        false
+    } else if warm_ms > 0 && min_ms >= 3000 && elapsed_ms - warm_ms < min_ms - 1000 {
+        false
+    } else {
+        true
+    }
+}
+
 pub fn format_tenths(tenths: u64) -> str {
     let whole = tenths / 10
     let frac = tenths % 10
@@ -95,6 +122,31 @@ test "mbps math" {
     assert format_tenths(890) == "89.0"
     assert format_tenths(5) == "0.5"
     assert mbps_tenths(Sample { bytes: 100, ms: 0 }) == 0
+}
+
+test "steady sample discards warmup" {
+    // 70 MiB in 6 s, of which 8 MiB arrived in the warmup second:
+    // the steady 62 MiB over 5 s is the settled speed.
+    let s = steady_sample(73400320, 6000, 8388608, 1000)
+    assert s.bytes == 65011712
+    assert s.ms == 5000
+    // No warmup mark: everything counts.
+    let whole = steady_sample(10485760, 942, 0, 0)
+    assert whole.bytes == 10485760
+    assert whole.ms == 942
+}
+
+test "download needs six seconds and real bytes" {
+    // Too early, however fast.
+    assert !download_done(3000, 6000, 73400320, 1000)
+    // Six seconds but only a trickle: keep going.
+    assert !download_done(6000, 6000, 500000, 1000)
+    // Warmup ended late, steady window still short: keep going.
+    assert !download_done(6000, 6000, 73400320, 2500)
+    // Six seconds, warmup at 1 s, plenty of bytes: done.
+    assert download_done(6000, 6000, 73400320, 1000)
+    // Exact-size mode never stops early.
+    assert !download_done(60000, 0, 73400320, 0)
 }
 
 test "ping stats" {
