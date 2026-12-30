@@ -4,13 +4,13 @@ namespace bloodtest
 // Latency + upload via Cloudflare, download via OVH proof files.
 // Swap Probe.Live for Probe.Fake and the whole report runs offline.
 // Swap Progress.Tui for Progress.Silent and the animated load
-// waves become plain text (--no-ui).
+// gauge becomes plain text (--no-ui).
 //
 // The default download runs at least 6 seconds so the connection
 // can stabilize; an explicit --mb is an exact-size quick test.
 
 pub fn usage() -> str {
-    "bloodtest - speed test in Blood\n\nusage: bloodtest [--fake] [--mb 1|10|100] [--seconds N] [--no-ui] [--history] [--help]\n  --fake       deterministic numbers, no network (service swap demo)\n  (default)    download runs at least 6 s so the connection stabilizes\n  --mb N       exact download size in MiB: 1, 10 or 100 (quick test)\n  --seconds N  minimum download seconds (default 6, max 60; 0 = exact --mb)\n  --no-ui      plain text, no animated waves\n  --ui         force animated waves even without TERM\n  --history    print bloodtest-history.csv and exit\n"
+    "bloodtest - speed test in Blood\n\nusage: bloodtest [--fake] [--mb 1|10|100] [--seconds N] [--no-ui] [--history] [--help]\n  --fake       deterministic numbers, no network (service swap demo)\n  (default)    download runs at least 6 s so the connection stabilizes\n  --mb N       exact download size in MiB: 1, 10 or 100 (quick test)\n  --seconds N  minimum download seconds (default 6, max 60; 0 = exact --mb)\n  --no-ui      plain text, no animated gauge\n  --ui         force animated gauge even without TERM\n  --history    print bloodtest-history.csv and exit\n"
 }
 
 priv fn report(mb: u64, min_ms: u64, save: bool, ui: bool) needs { Probe, Progress, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ProbeError } {
@@ -88,10 +88,7 @@ priv fn report(mb: u64, min_ms: u64, save: bool, ui: bool) needs { Probe, Progre
     let verdict = grade(down_tenths)
 
     if ui {
-        let gauge_max: u64 = 1000
-        if down_tenths > gauge_max {
-            gauge_max = down_tenths
-        }
+        let gauge_max = scale_max(down_tenths, 2000)
         Progress.tick(Frame {
             phase: "DONE",
             headline: "$down_text Mbps · $verdict",
@@ -100,7 +97,7 @@ priv fn report(mb: u64, min_ms: u64, save: bool, ui: bool) needs { Probe, Progre
             gauge: down_tenths,
             gauge_max: gauge_max,
             detail: "ping $ping ms (best $best, jitter $jit) · upload $up_text Mbps",
-            context: "wave is your ping, gauge is download",
+            context: "needle is download, wave is your ping",
             tick: 0,
         })
         Progress.finish()

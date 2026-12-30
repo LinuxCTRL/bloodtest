@@ -4,8 +4,12 @@ namespace bloodtest
 // string of ANSI + block characters comes out, so every visual is
 // testable with plain numbers. The Progress service is the second
 // service swap in this project: main provides Progress.Tui for the
-// animated waves, or Progress.Silent for plain text (--no-ui), and
+// animated gauge, or Progress.Silent for plain text (--no-ui), and
 // the probe code calling Progress.tick never knows which it got.
+//
+// The gauge is fast.com in a terminal: three concentric red arcs,
+// a needle that sweeps as the speed climbs, the number huge under
+// it, and the load wave still rolling along the bottom.
 
 pub struct Frame {
     pub phase: str,
@@ -151,53 +155,6 @@ pub fn wave_line(wave: Vec<u64>, wave_max: u64, width: u64) -> str {
     out
 }
 
-fn partial(eighths: u64) -> str {
-    if eighths >= 7 {
-        "▉"
-    } else if eighths == 6 {
-        "▊"
-    } else if eighths == 5 {
-        "▋"
-    } else if eighths == 4 {
-        "▌"
-    } else if eighths == 3 {
-        "▍"
-    } else if eighths == 2 {
-        "▎"
-    } else {
-        "▏"
-    }
-}
-
-// A gauge bar with eighth-block precision on the leading edge.
-pub fn gauge_line(value: u64, gauge_max: u64, width: u64) -> str {
-    let out = ""
-    let eighths: u64 = 0
-    if gauge_max > 0 {
-        eighths = value * width * 8 / gauge_max
-        if eighths > width * 8 {
-            eighths = width * 8
-        }
-    }
-    let full = eighths / 8
-    let rest = eighths % 8
-    let i: u64 = 0
-    loop {
-        if i >= width {
-            break
-        }
-        if i < full {
-            out.push("█")
-        } else if i == full && rest > 0 {
-            out.push(partial(rest))
-        } else {
-            out.push("░")
-        }
-        i = i + 1
-    }
-    out
-}
-
 // Decorative load wave for phases with no live number yet. Values
 // are heights 1..8, shifted by tick so the wave rolls.
 pub fn load_wave(tick: u64, width: u64) -> Vec<u64> {
@@ -214,25 +171,269 @@ pub fn load_wave(tick: u64, width: u64) -> Vec<u64> {
     out
 }
 
+// The dial scale never shrinks below a floor (200 Mbps download,
+// 50 upload), so the needle means the same thing every run and
+// only pegs right when a link beats the floor outright.
+pub fn scale_max(value: u64, floor: u64) -> u64 {
+    if value > floor {
+        value
+    } else {
+        floor
+    }
+}
+
+// Needle position in 25 steps: 0 points left (zero), 12 straight
+// up (half scale), 24 right (full scale).
+pub fn needle_step(value: u64, gauge_max: u64) -> u64 {
+    if gauge_max == 0 {
+        0
+    } else if value >= gauge_max {
+        24
+    } else {
+        value * 24 / gauge_max
+    }
+}
+
+fn abs_i64(n: i64) -> i64 {
+    if n < 0 {
+        0 - n
+    } else {
+        n
+    }
+}
+
+// The dial: three concentric arcs (radii 20/15/10) and a needle,
+// drawn on a 44x9 grid with integer math only. Terminal cells are
+// about twice as tall as wide, so vertical distance counts 2.5x
+// horizontal or the semicircle would come out squashed flat.
+// cos/sin are scaled by 100, one pair per needle step.
+pub fn dial_lines(value: u64, gauge_max: u64) -> Vec<str> {
+    let cos: Vec<i64> = [-100, -99, -97, -92, -87, -79, -71, -61, -50, -38, -26, -13, 0, 13, 26, 38, 50, 61, 71, 79, 87, 92, 97, 99, 100]
+    let sin: Vec<i64> = [0, 13, 26, 38, 50, 61, 71, 79, 87, 92, 97, 99, 100, 99, 97, 92, 87, 79, 71, 61, 50, 38, 26, 13, 0]
+    let step = needle_step(value, gauge_max)
+    let lines: Vec<str> = []
+    let y: u64 = 0
+    loop {
+        if y >= 9 {
+            break
+        }
+        let up: i64 = 8 - y.to_i64()
+        let line = ""
+        let x: u64 = 0
+        loop {
+            if x >= 44 {
+                break
+            }
+            let dx: i64 = x.to_i64() - 22
+            // Squared radius, scaled by 4 to keep the 2.5 vertical
+            // factor integral: (2*dx)^2 + (5*up)^2.
+            let r2 = 4 * dx * dx + 25 * up * up
+            let cell = " "
+            if (r2 >= 1475 && r2 <= 1665) || (r2 >= 807 && r2 <= 949) || (r2 >= 339 && r2 <= 433) {
+                cell = "▓"
+            }
+            // On the needle ray? Projection along it within its
+            // length, perpendicular distance near zero (both x2).
+            let proj = 2 * dx * cos[step] + 5 * up * sin[step]
+            let perp = abs_i64(2 * dx * sin[step] - 5 * up * cos[step])
+            if proj >= 300 && proj <= 3800 && perp < 140 {
+                cell = "█"
+            }
+            if y == 8 && dx >= 0 - 1 && dx <= 1 {
+                if dx == 0 {
+                    cell = "●"
+                } else {
+                    cell = "█"
+                }
+            }
+            line.push(cell)
+            x = x + 1
+        }
+        lines.push(line)
+        y = y + 1
+    }
+    lines
+}
+
+// One row of a 5-row block digit. Digits are 4 cells wide, the
+// decimal point 2, so "96.3" stands 17 cells wide and 5 tall.
+fn glyph_row(byte: u8, row: u64) -> str {
+    let rows: Vec<str> = if byte == 48 {
+        ["████", "█  █", "█  █", "█  █", "████"]
+    } else if byte == 49 {
+        ["   █", "  ██", " █ █", "   █", " ███"]
+    } else if byte == 50 {
+        ["████", "   █", "████", "█   ", "████"]
+    } else if byte == 51 {
+        ["████", "   █", " ███", "   █", "████"]
+    } else if byte == 52 {
+        ["█  █", "█  █", "████", "   █", "   █"]
+    } else if byte == 53 {
+        ["████", "█   ", "████", "   █", "████"]
+    } else if byte == 54 {
+        ["████", "█   ", "████", "█  █", "████"]
+    } else if byte == 55 {
+        ["████", "   █", "  █ ", " █  ", " █  "]
+    } else if byte == 56 {
+        ["████", "█  █", "████", "█  █", "████"]
+    } else if byte == 57 {
+        ["████", "█  █", "████", "   █", "████"]
+    } else if byte == 46 {
+        ["  ", "  ", "  ", "  ", "██"]
+    } else {
+        ["    ", "    ", "████", "    ", "    "]
+    }
+    rows[row].clone()
+}
+
+fn spaces(n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= n {
+            break
+        }
+        out.push(" ")
+        i = i + 1
+    }
+    out
+}
+
+// The huge number under the dial, unit riding at its top right
+// like fast.com. The whole group is centred in the 44-cell frame.
+pub fn big_number_lines(number: str, unit: str) -> Vec<str> {
+    let width: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= number.len() {
+            break
+        }
+        if i > 0 {
+            width = width + 1
+        }
+        if number.byte(i) == 46 {
+            width = width + 2
+        } else {
+            width = width + 4
+        }
+        i = i + 1
+    }
+    let group = width
+    if unit.len() > 0 {
+        group = group + 1 + unit.len()
+    }
+    let pad: u64 = 0
+    if group < 44 {
+        pad = (44 - group) / 2
+    }
+    let lines: Vec<str> = []
+    let row: u64 = 0
+    loop {
+        if row >= 5 {
+            break
+        }
+        let line = spaces(pad)
+        let j: u64 = 0
+        loop {
+            if j >= number.len() {
+                break
+            }
+            if j > 0 {
+                line.push(" ")
+            }
+            line.push(glyph_row(number.byte(j), row))
+            j = j + 1
+        }
+        if row == 0 && unit.len() > 0 {
+            line.push(" ")
+            line.push(unit)
+        }
+        lines.push(line)
+        row = row + 1
+    }
+    lines
+}
+
+// "0        DOWNLOAD        200 Mbps": scale ends under the arc
+// feet, phase centred between them.
+fn scale_line(frame: Frame) -> str {
+    let scale = ""
+    if frame.phase == "PING" {
+        scale = "${frame.gauge_max} ms"
+    } else {
+        let top = frame.gauge_max / 10
+        scale = "$top Mbps"
+    }
+    let centre: u64 = 0
+    if frame.phase.len() < 44 {
+        centre = (44 - frame.phase.len()) / 2
+    }
+    let line = "0"
+    if centre > 1 {
+        line.push(spaces(centre - 1))
+    }
+    line.push(frame.phase)
+    let used = centre + frame.phase.len() + scale.len()
+    if used < 44 {
+        line.push(spaces(44 - used))
+    }
+    line.push(scale)
+    line
+}
+
+
 pub fn render_frame(frame: Frame, color: bool) -> str {
     let red = ""
     let bright = ""
+    let cream = ""
     let dim = ""
     let reset = ""
     if color {
         red = "\x1b[1;38;5;196m"
         bright = "\x1b[38;5;203m"
+        cream = "\x1b[1;38;5;230m"
         dim = "\x1b[2m"
         reset = "\x1b[0m"
     }
     let spin = spinner(frame.tick)
     let wave = wave_line(frame.wave, frame.wave_max, 44)
-    let gauge = gauge_line(frame.gauge, frame.gauge_max, 44)
+    // Headline "96.3 Mbps" splits into the huge number and its
+    // unit; "connecting..." has no number yet, so the dial shows
+    // dashes until the first bytes land.
+    let parts = frame.headline.split(" ")
+    let number = "---"
+    let unit = ""
+    if parts.len() > 0 && parts[0].len() > 0 {
+        let first = parts[0].byte(0)
+        if first >= 48 && first <= 57 {
+            number = parts[0]
+            let i: u64 = 1
+            loop {
+                if i >= parts.len() {
+                    break
+                }
+                if unit.len() > 0 {
+                    unit.push(" ")
+                }
+                unit.push(parts[i])
+                i = i + 1
+            }
+        }
+    }
     let out = "\x1b[H"
     out.push("  $red● bloodtest$reset                                  $bright$spin$reset\x1b[K\n")
     out.push("  $dim────────────────────────────────────────────$reset\x1b[K\n")
-    out.push("  $red${frame.phase}$reset   ${frame.headline}\x1b[K\n")
-    out.push("  $bright$gauge$reset\x1b[K\n")
+    for line in dial_lines(frame.gauge, frame.gauge_max) {
+        // Arcs red, needle and pivot cream so the sweep reads
+        // against them; plain text keeps ▓ vs █ for the same job.
+        let painted = line.replace("█", "$cream█$red").replace("●", "$cream●$red")
+        out.push("  $red$painted$reset\x1b[K\n")
+    }
+    let scale = scale_line(frame)
+    out.push("  $dim$scale$reset\x1b[K\n")
+    for line in big_number_lines(number, unit) {
+        out.push("  $cream$line$reset\x1b[K\n")
+    }
     out.push("  $red$wave$reset\x1b[K\n")
     out.push("  ${frame.detail}\x1b[K\n")
     out.push("  $dim${frame.context}$reset\x1b[K\x1b[J")
@@ -245,14 +446,6 @@ test "wave scales to peak and pads left" {
     assert wave_line([], 100, 3) == "▁▁▁"
     // Only the last `width` samples show.
     assert wave_line([100, 0, 0], 100, 2) == "▁▁"
-}
-
-test "gauge fills proportionally" {
-    assert gauge_line(0, 100, 4) == "░░░░"
-    assert gauge_line(100, 100, 4) == "████"
-    assert gauge_line(50, 100, 4) == "██░░"
-    assert gauge_line(200, 100, 4) == "████"
-    assert gauge_line(1, 16, 4) == "▎░░░"
 }
 
 test "load wave rolls with tick" {
@@ -277,6 +470,39 @@ test "frame renders phase and headline" {
     }
     let text = render_frame(frame, false)
     assert text.contains("DOWNLOAD")
-    assert text.contains("96.3 Mbps")
+    assert text.contains("100 Mbps")
+    assert text.contains("▓")
+    assert text.contains("●")
     assert text.contains("ping 162 ms")
+}
+
+test "needle sweeps left to right" {
+    assert needle_step(0, 2000) == 0
+    assert needle_step(1000, 2000) == 12
+    assert needle_step(2000, 2000) == 24
+    assert needle_step(5000, 2000) == 24
+    assert needle_step(10, 0) == 0
+    assert scale_max(963, 2000) == 2000
+    assert scale_max(2500, 2000) == 2500
+    // Zero: needle lies along the bottom pointing left.
+    let zero = dial_lines(0, 2000)
+    assert zero.len() == 9
+    assert zero[8].contains("█●")
+    assert zero[0].contains("▓")
+    // Half scale: needle stands straight up through the arcs.
+    let half = dial_lines(1000, 2000)
+    assert half[1].contains("█")
+    assert half[8].contains("█●█")
+    // Full scale: needle lies along the bottom pointing right.
+    let full = dial_lines(2000, 2000)
+    assert full[8].contains("●█")
+}
+
+test "big number stands five rows tall" {
+    let lines = big_number_lines("96.3", "Mbps")
+    assert lines.len() == 5
+    assert lines[0].contains("████ ████    ████ Mbps")
+    assert lines[4].contains("██")
+    let dashes = big_number_lines("---", "")
+    assert dashes[2].contains("████ ████ ████")
 }
