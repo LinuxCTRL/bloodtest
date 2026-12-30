@@ -1,0 +1,116 @@
+namespace bloodtest
+
+// Pure math for bloodtest. No services, no I/O: every function here
+// is testable with plain numbers, which is the point of the tutorial.
+
+@derive(Copy)
+pub struct Sample {
+    pub bytes: u64,
+    pub ms: u64,
+}
+
+// Megabits per second, multiplied by 10 so we can print one decimal
+// without floating point: 891 means 89.1 Mbps.
+pub fn mbps_tenths(s: Sample) -> u64 {
+    if s.ms == 0 {
+        0
+    } else {
+        s.bytes * 8 / (s.ms * 100)
+    }
+}
+
+pub fn format_tenths(tenths: u64) -> str {
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac"
+}
+
+pub fn minimum(values: Vec<u64>) -> u64 {
+    if values.len() == 0 {
+        0
+    } else {
+        let best = values[0]
+        for v in values {
+            if v < best {
+                best = v
+            }
+        }
+        best
+    }
+}
+
+// Jitter: the median jump between consecutive probes. Median, not
+// mean, so one 5-second wifi spike does not poison the number.
+pub fn jitter(values: Vec<u64>) -> u64 {
+    if values.len() < 2 {
+        0
+    } else {
+        let gaps: Vec<u64> = []
+        let i: u64 = 1
+        loop {
+            if i >= values.len() {
+                break
+            }
+            let a = values[i - 1]
+            let b = values[i]
+            if b > a {
+                gaps.push(b - a)
+            } else {
+                gaps.push(a - b)
+            }
+            i = i + 1
+        }
+        median(gaps)
+    }
+}
+
+pub fn median(values: Vec<u64>) -> u64 {
+    if values.len() == 0 {
+        0
+    } else {
+        let sorted = values.clone()
+        sorted.sort()
+        sorted[sorted.len() / 2]
+    }
+}
+
+pub fn grade(download_tenths: u64) -> str {
+    if download_tenths >= 500 {
+        "fast"
+    } else if download_tenths >= 250 {
+        "good"
+    } else if download_tenths >= 100 {
+        "okay"
+    } else if download_tenths >= 50 {
+        "slow"
+    } else {
+        "painful"
+    }
+}
+
+test "mbps math" {
+    // 10,485,760 bytes in 942 ms is about 89.0 Mbps.
+    let s = Sample { bytes: 10485760, ms: 942 }
+    assert mbps_tenths(s) == 890
+    assert format_tenths(890) == "89.0"
+    assert format_tenths(5) == "0.5"
+    assert mbps_tenths(Sample { bytes: 100, ms: 0 }) == 0
+}
+
+test "ping stats" {
+    let pings: Vec<u64> = [160, 170, 165, 200]
+    assert minimum(pings) == 160
+    // gaps 10, 5, 35 -> median gap 10
+    assert jitter(pings) == 10
+    assert jitter([42]) == 0
+    assert median(pings) == 170
+    assert median([]) == 0
+}
+
+test "grades" {
+    assert grade(890) == "fast"
+    assert grade(250) == "good"
+    assert grade(100) == "okay"
+    assert grade(50) == "slow"
+    assert grade(3) == "painful"
+}

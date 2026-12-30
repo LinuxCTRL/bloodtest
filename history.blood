@@ -1,0 +1,57 @@
+namespace bloodtest
+
+// History: one CSV line per run in bloodtest-history.csv, so you
+// can watch your connection over days instead of trusting one test.
+
+pub fn history_path() -> str {
+    "bloodtest-history.csv"
+}
+
+pub fn history_line(
+    when: str,
+    ping: u64,
+    jitter_ms: u64,
+    download_tenths: u64,
+    upload_tenths: u64,
+) -> str {
+    let down = format_tenths(download_tenths)
+    let up = format_tenths(upload_tenths)
+    "$when,$ping,$jitter_ms,$down,$up\n"
+}
+
+pub fn append_history(line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = history_path()
+    let exists = std.sys.Fs.exists(path) ?? false
+    if exists {
+        let old = std.sys.Fs.read_text(path) ?? ""
+        let next = old
+        next.push(line)
+        std.sys.write_text(path, next)?
+    } else {
+        let header = "when,ping_ms,jitter_ms,download_mbps,upload_mbps\n"
+        header.push(line)
+        std.sys.write_text(path, header)?
+    }
+}
+
+pub fn read_history() -> str needs { std.sys.Fs } {
+    let path = history_path()
+    let exists = std.sys.Fs.exists(path) ?? false
+    if exists {
+        std.sys.Fs.read_text(path) ?? ""
+    } else {
+        "no history yet: run bloodtest once first\n"
+    }
+}
+
+test "history round trip in memory" {
+    provide { std.sys.MemFs } {
+        let line = history_line("2026-12-30T17:00:00Z", 42, 3, 890, 230)
+        assert line == "2026-12-30T17:00:00Z,42,3,89.0,23.0\n"
+        append_history(line)?
+        append_history(line)?
+        let text = read_history()
+        assert text.contains("when,ping_ms")
+        assert text.contains("89.0,23.0")
+    }
+}

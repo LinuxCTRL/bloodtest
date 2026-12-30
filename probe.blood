@@ -1,0 +1,141 @@
+namespace bloodtest
+
+// The Probe service: everything that touches the network lives
+// behind this interface. `main` provides Probe.Live (real curl
+// requests); tests and `--fake` provide Probe.Fake (fixed numbers,
+// no network). The speed math never knows which one it got.
+
+@derive(Copy, Show)
+pub struct ProbeError {
+    pub code: u64,
+}
+
+pub service Probe default Probe.Live {
+    fn ping_ms() -> u64 fails { ProbeError };
+    fn download(mb: u64) -> Sample fails { ProbeError };
+    fn upload(mb: u64) -> Sample fails { ProbeError };
+}
+
+// Run curl and return its stdout, mapping every failure to ProbeError.
+fn curl_once(args: Vec<str>) -> str needs { std.sys.Process } fails { ProbeError } {
+    let cmd = std.sys.command("curl")
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = try { std.sys.Process.run(cmd)? } catch {
+        std.sys.IoError { .. } => fail ProbeError { code: 1 },
+        std.sys.Nonzero { .. } => fail ProbeError { code: 2 },
+    }
+    out.stdout
+}
+
+// One retry: cafe wifi drops a request now and then, and a speed
+// test that dies on the first hiccup measures nothing.
+fn curl(args: Vec<str>) -> str needs { std.sys.Process } fails { ProbeError } {
+    try { curl_once(args)? } catch {
+        ProbeError { .. } => curl_once(args)?,
+    }
+}
+
+// curl prints "<seconds> <bytes>"; turn that into a Sample.
+fn parse_sample(text: str) -> Sample fails { ProbeError } {
+    let parts = text.trim().split(" ")
+    if parts.len() < 2 {
+        fail ProbeError { code: 3 }
+    }
+    let seconds = std.num.parse_f64(parts[0]) ?? 0.0
+    let bytes = std.num.parse_u64(parts[1]) ?? 0
+    let ms = (seconds * 1000.0).to_u64()
+    if bytes == 0 {
+        fail ProbeError { code: 4 }
+    }
+    Sample { bytes: bytes, ms: ms }
+}
+
+pub layer Probe.Live: Probe needs { std.sys.Process, std.sys.Fs } {
+    fn ping_ms() -> u64 fails { ProbeError } {
+        // A zero-byte Cloudflare download: DNS + TLS + first byte.
+        let text = curl([
+            "-s",
+            "--max-time",
+            "10",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{time_total} 1",
+            "https://speed.cloudflare.com/__down?bytes=0",
+        ])?
+        let sample = parse_sample(text)?
+        sample.ms
+    }
+
+    fn download(mb: u64) -> Sample fails { ProbeError } {
+        // OVH proof files: 1Mb.dat, 10Mb.dat, 100Mb.dat (MiB sizes).
+        let url = "https://proof.ovh.net/files/${mb}Mb.dat"
+        let text = curl([
+            "-s",
+            "--max-time",
+            "120",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{time_total} %{size_download}",
+            url,
+        ])?
+        parse_sample(text)?
+    }
+
+    fn upload(mb: u64) -> Sample fails { ProbeError } {
+        // Write a temp file of zeros, POST it to Cloudflare, report.
+        let path = "/tmp/bloodtest-upload.bin"
+        let zeros: Vec<u8> = Vec.filled(mb * 1000000, 0)
+        try { std.sys.Fs.write(path, zeros)? } catch {
+            std.sys.IoError { .. } => fail ProbeError { code: 5 },
+        }
+        let data_arg = "@$path"
+        let text = curl([
+            "-s",
+            "--max-time",
+            "60",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{time_total} %{size_upload}",
+            "--data-binary",
+            data_arg,
+            "https://speed.cloudflare.com/__up",
+        ])?
+        parse_sample(text)?
+    }
+}
+
+// Deterministic numbers for tests and offline demos. Same math,
+// same report, zero network: this is the service swap in action.
+pub layer Probe.Fake: Probe {
+    fn ping_ms() -> u64 fails { ProbeError } {
+        42
+    }
+
+    fn download(mb: u64) -> Sample fails { ProbeError } {
+        Sample { bytes: mb * 1048576, ms: 942 }
+    }
+
+    fn upload(mb: u64) -> Sample fails { ProbeError } {
+        Sample { bytes: mb * 1000000, ms: 348 }
+    }
+}
+
+test "fake probe is deterministic" {
+    provide { Probe.Fake } {
+        assert Probe.ping_ms()? == 42
+        let down = Probe.download(10)?
+        assert down.bytes == 10485760
+        assert mbps_tenths(down) == 890
+    }
+}
+
+test "parse curl output" {
+    let s = parse_sample("0.942 10485760")?
+    assert s.ms == 942
+    assert s.bytes == 10485760
+}

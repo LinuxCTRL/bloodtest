@@ -1,0 +1,115 @@
+namespace bloodtest
+
+// bloodtest: a small, honest speed test written in Blood.
+// Latency + upload via Cloudflare, download via OVH proof files.
+// Swap Probe.Live for Probe.Fake and the whole report runs offline.
+
+pub fn usage() -> str {
+    "bloodtest - speed test in Blood\n\nusage: bloodtest [--fake] [--mb 1|10|100] [--history] [--help]\n  --fake     deterministic numbers, no network (service swap demo)\n  --mb N     download size in MiB: 1, 10 (default) or 100\n  --history  print bloodtest-history.csv and exit\n"
+}
+
+fn report(mb: u64, save: bool) needs { Probe, std.sys.Stdio, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError, ProbeError } {
+    std.sys.Stdio.write_out("bloodtest: probing...\n")?
+
+    let pings: Vec<u64> = []
+    let i: u64 = 0
+    loop {
+        if i >= 6 {
+            break
+        }
+        let sample = Probe.ping_ms()?
+        // First probe pays DNS + TLS setup: warmup, not counted.
+        if i > 0 {
+            pings.push(sample)
+        }
+        i = i + 1
+    }
+    let ping = median(pings)
+    let best = minimum(pings)
+    let jit = jitter(pings)
+
+    let down = Probe.download(mb)?
+    let down_tenths = mbps_tenths(down)
+    let up = Probe.upload(1)?
+    let up_tenths = mbps_tenths(up)
+
+    let down_text = format_tenths(down_tenths)
+    let up_text = format_tenths(up_tenths)
+    let verdict = grade(down_tenths)
+
+    let out = "ping      $ping ms (best $best ms, jitter $jit ms)\n"
+    out.push("download  $down_text Mbps ($verdict)\n")
+    out.push("upload    $up_text Mbps\n")
+    std.sys.Stdio.write_out(out)?
+
+    if save {
+        let when = std.time.format_rfc3339(std.sys.Clock.wall())
+        append_history(history_line(when, ping, jit, down_tenths, up_tenths))?
+        std.sys.Stdio.write_out("saved to bloodtest-history.csv\n")?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    let fake = false
+    let mb: u64 = 10
+    let show_history = false
+    let i: u64 = 0
+    loop {
+        if i >= args.len() {
+            break
+        }
+        let arg = args[i]
+        if arg == "--fake" {
+            fake = true
+        } else if arg == "--history" {
+            show_history = true
+        } else if arg == "--help" {
+            std.sys.Stdio.write_out(usage())?
+            return 0
+        } else if arg == "--mb" {
+            if i + 1 < args.len() {
+                mb = std.num.parse_u64(args[i + 1]) ?? 10
+                i = i + 1
+            }
+        }
+        i = i + 1
+    }
+    if mb != 1 && mb != 10 && mb != 100 {
+        mb = 10
+    }
+
+    if show_history {
+        provide { std.sys.Host } {
+            std.sys.Stdio.write_out(read_history())?
+        }
+        return 0
+    }
+
+    if fake {
+        provide { std.sys.Host, Probe.Fake } {
+            try { report(mb, false)? } catch {
+                ProbeError { .. } => {
+                    std.sys.Stdio.eprintln("bloodtest: probe failed")
+                    return 1
+                },
+                _ => ?,
+            }
+        }
+    } else {
+        provide { std.sys.Host, Probe.Live } {
+            try { report(mb, true)? } catch {
+                ProbeError { code } => {
+                    std.sys.Stdio.eprintln("bloodtest: probe failed code $code (network? curl installed?)")
+                    return 1
+                },
+                _ => ?,
+            }
+        }
+    }
+    0
+}
+
+test "usage mentions fake mode" {
+    assert usage().contains("--fake")
+}
